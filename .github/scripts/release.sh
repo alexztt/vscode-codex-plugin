@@ -110,12 +110,37 @@ if [[ "$release_exists" == true ]]; then
   fi
 fi
 
+tag_found=false
 if git show-ref --verify --quiet "refs/tags/$tag"; then
+  tag_found=true
   if [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$GITHUB_SHA" ]]; then
     echo "标签 $tag 指向其他提交，拒绝为其上传当前构建。" >&2
     exit 1
   fi
-elif [[ "$release_exists" == true && "$(release_field target)" != "$GITHUB_SHA" ]]; then
+fi
+
+check_remote_tag() {
+  local refs object reference tag_commit=''
+  if ! refs="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")"; then return 1; fi
+  while IFS=$'\t' read -r object reference; do
+    if [[ "$reference" == "refs/tags/$tag^{}" ]]; then
+      tag_commit="$object"
+      break
+    elif [[ "$reference" == "refs/tags/$tag" ]]; then
+      tag_commit="$object"
+    fi
+  done <<< "$refs"
+  if [[ -n "$tag_commit" ]]; then
+    tag_found=true
+    if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+      echo "标签 $tag 指向其他提交，拒绝为其上传当前构建。" >&2
+      return 1
+    fi
+  fi
+}
+
+check_remote_tag
+if [[ "$tag_found" == false && "$release_exists" == true && "$(release_field target)" != "$GITHUB_SHA" ]]; then
   echo "Release $tag 的目标提交与当前提交不一致。" >&2
   exit 1
 fi
@@ -149,6 +174,7 @@ if [[ "$(release_field assetCount)" != 1 || "$(release_field assetState)" != upl
   exit 1
 fi
 
+check_remote_tag
 if [[ "$(release_field draft)" == true ]]; then
   gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
   require_release

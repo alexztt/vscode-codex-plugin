@@ -70,6 +70,7 @@ function fixture(t, version = '0.2.0') {
   git(directory, ['add', 'package.json']);
   git(directory, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${path.join(directory, 'no-hooks')}`, 'commit', '-q', '-m', 'fixture']);
   const commit = git(directory, ['rev-parse', 'HEAD']);
+  git(directory, ['remote', 'add', 'origin', path.join(directory, '.git')]);
   const state = path.join(directory, 'github.json');
   const log = path.join(directory, 'commands.log');
   fs.writeFileSync(state, JSON.stringify({ release: null }));
@@ -135,6 +136,43 @@ test('已存在的标签指向其他提交时拒绝发布', (t) => {
   const result = runRelease(context);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /标签 v0\.2\.0 指向其他提交/);
+  assert.equal(JSON.parse(fs.readFileSync(context.state, 'utf8')).release, null);
+  assert.doesNotMatch(fs.readFileSync(context.log, 'utf8'), /npm |npx |release create/);
+});
+
+test('远端新增但本地尚未获取的冲突标签不会被用于发布', (t) => {
+  const context = fixture(t);
+  const remote = path.join(context.directory, 'remote.git');
+  git(context.directory, ['init', '-q', '--bare', remote]);
+  git(context.directory, ['remote', 'set-url', 'origin', remote]);
+  git(context.directory, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+  git(context.directory, ['--git-dir', remote, 'tag', 'v0.2.0', context.commit]);
+  fs.writeFileSync(path.join(context.directory, 'next.txt'), 'new commit');
+  git(context.directory, ['add', 'next.txt']);
+  git(context.directory, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${path.join(context.directory, 'no-hooks')}`, 'commit', '-q', '-m', 'next']);
+  context.env.GITHUB_SHA = git(context.directory, ['rev-parse', 'HEAD']);
+  const result = runRelease(context);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /标签 v0\.2\.0 指向其他提交/);
+  assert.equal(JSON.parse(fs.readFileSync(context.state, 'utf8')).release, null);
+  assert.doesNotMatch(fs.readFileSync(context.log, 'utf8'), /npm |npx |release create/);
+});
+
+test('远端附注标签指向当前提交时可以发布', (t) => {
+  const context = fixture(t);
+  git(context.directory, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'tag', '-a', 'v0.2.0', '-m', 'fixture', context.commit]);
+  const result = runRelease(context);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const release = JSON.parse(fs.readFileSync(context.state, 'utf8')).release;
+  assert.equal(release.target_commitish, context.commit);
+  assert.equal(release.draft, false);
+});
+
+test('无法检查远端标签时不会继续发布', (t) => {
+  const context = fixture(t);
+  git(context.directory, ['remote', 'set-url', 'origin', path.join(context.directory, 'missing-remote.git')]);
+  const result = runRelease(context);
+  assert.notEqual(result.status, 0);
   assert.equal(JSON.parse(fs.readFileSync(context.state, 'utf8')).release, null);
   assert.doesNotMatch(fs.readFileSync(context.log, 'utf8'), /npm |npx |release create/);
 });
