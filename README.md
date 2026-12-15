@@ -10,14 +10,17 @@ VS Code 没有提供将其他桌面程序作为编辑器控件嵌入的公开接
 - 切换到其他编辑器标签或其他应用时，Codex 窗口会移到 VS Code 后方。最小化 VS Code 时，Codex 仍可能作为独立窗口出现。
 - 两个程序的窗口是分开的，因此 VS Code 的快捷输入框、弹窗和浮动区域可能被 Codex 覆盖；拖动或调整窗口时也可能出现短暂延迟。
 - 依赖 Windows UI Automation 查找编辑区，VS Code 或 Codex 更新、不同的权限级别、远程桌面、多显示器和不同 DPI 缩放可能影响效果。当前验证环境为 Windows 和 VS Code 1.150；其他环境尚未完整测试。
-- 同一时间只能由一个 VS Code 窗口管理 Codex。点击 Codex 窗口自己的关闭按钮会关闭 Codex；关闭 VS Code 的“Codex 桌面”标签则会尝试恢复独立窗口。
+- 同一 VS Code 用户配置档中的多个窗口可以共用一个 Codex：在每个窗口打开“Codex 桌面”标签后，切换到哪个窗口，Codex 就会转移到哪个窗口。同一时刻只有一个窗口显示 Codex。
+- 点击 Codex 窗口自己的关闭按钮会关闭 Codex；关闭当前管理 Codex 的标签会尝试恢复独立窗口。关闭其他窗口的标签不会影响当前使用。
 
 ## 安装和使用
 
-1. 在 VS Code 的扩展视图中选择“从 VSIX 安装…”，选择本项目生成的 `codex-desktop-in-vscode-0.1.0.vsix`。也可使用 `code --install-extension codex-desktop-in-vscode-0.1.0.vsix`。
+1. 在 VS Code 的扩展视图中选择“从 VSIX 安装…”，选择本项目生成的 `codex-desktop-in-vscode-0.1.1.vsix`。也可使用 `code --install-extension codex-desktop-in-vscode-0.1.1.vsix`。
 2. 打开 Codex 桌面应用，并确保只有一个 Codex 主窗口。
-3. 在 VS Code 中按 `Ctrl+Shift+P`，运行 **Codex 桌面：在编辑区显示**。
-4. 关闭“Codex 桌面”编辑器标签，即可恢复 Codex 的独立窗口。若未找到 Codex，打开 Codex 后点击面板中的“重新连接”。
+3. 在每个需要使用 Codex 的 VS Code 窗口中按 `Ctrl+Shift+P`，运行 **Codex 桌面：在编辑区显示**。切换这些窗口时，Codex 会自动跟随。
+4. 关闭当前“Codex 桌面”编辑器标签，即可恢复 Codex 的独立窗口。若未找到 Codex，打开 Codex 后点击面板中的“重新连接”。
+
+从旧版本升级后，请重新加载所有已打开的 VS Code 窗口，避免旧版窗口助手继续占用连接。
 
 ## 恢复窗口
 
@@ -27,4 +30,4 @@ VS Code 没有提供将其他桌面程序作为编辑器控件嵌入的公开接
 
 ## 从源码运行
 
-在 VS Code 中打开项目目录，按 `F5` 启动扩展开发宿主，然后在开发宿主中运行 **Codex 桌面：在编辑区显示**。项目运行时无需 npm 依赖。运行 `npm test` 可检查扩展的启动、标签切换和异常恢复流程。
+在 VS Code 中打开项目目录，按 `F5` 启动扩展开发宿主，然后在开发宿主中运行 **Codex 桌面：在编辑区显示**。项目运行时无需 npm 依赖。运行 `npm test` 可检查扩展启动、多窗口转移和异常恢复；原生窗口测试在 Windows 上运行。

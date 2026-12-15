@@ -99,9 +99,41 @@ function Write-BridgeEvent([string]$Type, [string]$Message) {
   [Console]::Out.Flush()
 }
 
+function Read-SavedWindow {
+  if (-not (Test-Path -LiteralPath $StatePath)) { return $null }
+  return (Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json)
+}
+
+function Write-SavedWindow($Saved) {
+  $writeId = [guid]::NewGuid().ToString('N')
+  $temporaryPath = "$StatePath.$PID.$writeId.tmp"
+  $backupPath = "$StatePath.$PID.$writeId.bak"
+  try {
+    $json = $Saved | ConvertTo-Json -Depth 5 -Compress
+    [System.IO.File]::WriteAllText($temporaryPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $StatePath) {
+      [System.IO.File]::Replace($temporaryPath, $StatePath, $backupPath)
+    } else {
+      [System.IO.File]::Move($temporaryPath, $StatePath)
+    }
+  } finally {
+    if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath -Force }
+    if (Test-Path -LiteralPath $backupPath) { Remove-Item -LiteralPath $backupPath -Force }
+  }
+}
+
+function Test-SavedOwnerAlive($Saved) {
+  if (-not $Saved -or -not $Saved.ownerProcessId -or -not $Saved.ownerStartTicks) { return $false }
+  $process = Get-Process -Id ([int]$Saved.ownerProcessId) -ErrorAction SilentlyContinue
+  if (-not $process) { return $false }
+  try {
+    return $process.StartTime.ToUniversalTime().Ticks -eq [long]$Saved.ownerStartTicks
+  } catch { return $true }
+}
+
 function Restore-SavedWindow {
-  if (-not (Test-Path -LiteralPath $StatePath)) { return }
-  $saved = Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json
+  $saved = Read-SavedWindow
+  if (-not $saved) { return }
   $window = [IntPtr][long]$saved.handle
   $valid = [CodexWindowBridge]::IsWindow($window) -and
     ([CodexWindowBridge]::ProcessId($window) -eq [uint32]$saved.processId)
@@ -206,15 +238,21 @@ $mutex = New-Object System.Threading.Mutex($false, 'Local\CodexDesktopInVSCode')
 $hasLock = $false
 $exitCode = 0
 try {
-  try { $hasLock = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
-  if (-not $hasLock) { throw '已有另一个 VS Code 窗口正在管理 Codex。' }
-  Restore-SavedWindow
-  if ($Recover) { return }
+  if ($Recover) {
+    try { $hasLock = $mutex.WaitOne(3000) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+    if (-not $hasLock) { throw 'Codex 窗口正在切换，请稍后重试恢复。' }
+    $saved = Read-SavedWindow
+    if (Test-SavedOwnerAlive $saved) { throw 'Codex 仍由另一个 VS Code 窗口管理，请先关闭其 Codex 标签。' }
+    Restore-SavedWindow
+    return
+  }
   if (-not $Marker -or $HostPid -le 0) { throw '窗口助手缺少必要参数。' }
   $hostProcess = Get-Process -Id $HostPid -ErrorAction Stop
+  $bridgeStartTicks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
   $target = Find-CodexWindow
   $targetWindow = $target.window
   $targetProcess = $target.process
+  $targetStartTicks = $targetProcess.StartTime.ToUniversalTime().Ticks
   $hostDocument = $null
   $visible = $true
   $connected = $false
@@ -243,56 +281,87 @@ try {
       }
     }
     if ($hostDocument -and -not $connected) {
-      $placement = New-Object CodexWindowBridge+PLACEMENT
-      $placement.Length = [System.Runtime.InteropServices.Marshal]::SizeOf([type][CodexWindowBridge+PLACEMENT])
-      if (-not [CodexWindowBridge]::GetWindowPlacement($targetWindow, [ref]$placement)) { throw '无法读取 Codex 窗口位置。' }
-      $snapshot = @{
-        handle = $targetWindow.ToInt64()
-        processId = $targetProcess.Id
-        startTicks = $targetProcess.StartTime.ToUniversalTime().Ticks
-        wasTopmost = (([CodexWindowBridge]::GetWindowLongPtr($targetWindow, -20).ToInt64() -band 0x8) -ne 0)
-        placement = $placement
-      }
-      $snapshot | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $StatePath -Encoding UTF8
       $connected = $true
-      Write-BridgeEvent 'status' '已连接 Codex。关闭此标签可恢复独立窗口。'
+      Write-BridgeEvent 'status' '已连接 Codex。切换 VS Code 窗口时会自动转移。'
     }
     if ($connected -and $hostDocument) {
       $hostWindow = $hostDocument.window
       if (-not [CodexWindowBridge]::IsWindow($hostWindow)) { break }
       $foreground = [CodexWindowBridge]::GetForegroundWindow()
-      $active = $visible -and -not [CodexWindowBridge]::IsIconic($hostWindow) -and
+      $candidateActive = $visible -and -not [CodexWindowBridge]::IsIconic($hostWindow) -and
         ([CodexWindowBridge]::IsOwnedBy($foreground, $hostWindow) -or [CodexWindowBridge]::BelongsTo($foreground, $targetWindow))
-      if ($active) {
+      $bounds = $null
+      if ($candidateActive) {
         try { $bounds = $hostDocument.document.Current.BoundingRectangle } catch {
           $hostDocument = Find-HostDocument $Marker
-          $bounds = $null
           if (-not $hostDocument) {
-            [void][CodexWindowBridge]::SetWindowPos($targetWindow, $hostWindow, 0, 0, 0, 0, 0x0013)
-            $behindHost = $true
             $waitingSince = [DateTime]::UtcNow
           }
         }
-        if ($bounds -and $bounds.Width -ge 100 -and $bounds.Height -ge 100) {
-          if ([CodexWindowBridge]::IsIconic($targetWindow) -or [CodexWindowBridge]::IsZoomed($targetWindow)) {
-            [void][CodexWindowBridge]::ShowWindowAsync($targetWindow, 9)
-            Start-Sleep -Milliseconds 200
+      }
+
+      try { $hasLock = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+      if ($hasLock) {
+        try {
+          $saved = Read-SavedWindow
+          if ($saved -and ([long]$saved.handle -ne $targetWindow.ToInt64() -or
+              [int]$saved.processId -ne $targetProcess.Id -or [long]$saved.startTicks -ne $targetStartTicks)) {
+            if (Test-SavedOwnerAlive $saved) { throw '另一个 VS Code 窗口正在管理不同的 Codex 窗口。' }
+            Restore-SavedWindow
+            $saved = $null
           }
-          $needsRaise = -not [CodexWindowBridge]::IsAbove($targetWindow, $hostWindow)
-          $order = if ($needsRaise) { [IntPtr](-1) } else { [IntPtr]::Zero }
-          if (-not [CodexWindowBridge]::SetWindowPos($targetWindow, $order, [int]$bounds.Left, [int]$bounds.Top, [int]$bounds.Width, [int]$bounds.Height, 0x0050)) {
-            throw "无法定位 Codex 窗口（Windows 错误 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())）。"
+          $foreground = [CodexWindowBridge]::GetForegroundWindow()
+          $hostActive = $visible -and -not [CodexWindowBridge]::IsIconic($hostWindow) -and
+            [CodexWindowBridge]::IsOwnedBy($foreground, $hostWindow)
+          $ownsWindow = $saved -and $saved.ownerMarker -eq $Marker -and [int]$saved.ownerProcessId -eq $PID
+          $targetActive = $visible -and $ownsWindow -and [CodexWindowBridge]::BelongsTo($foreground, $targetWindow)
+
+          if (($hostActive -or $targetActive) -and $bounds -and $bounds.Width -ge 100 -and $bounds.Height -ge 100) {
+            if (-not $saved) {
+              $placement = New-Object CodexWindowBridge+PLACEMENT
+              $placement.Length = [System.Runtime.InteropServices.Marshal]::SizeOf([type][CodexWindowBridge+PLACEMENT])
+              if (-not [CodexWindowBridge]::GetWindowPlacement($targetWindow, [ref]$placement)) { throw '无法读取 Codex 窗口位置。' }
+              $saved = [PSCustomObject]@{
+                handle = $targetWindow.ToInt64()
+                processId = $targetProcess.Id
+                startTicks = $targetStartTicks
+                wasTopmost = (([CodexWindowBridge]::GetWindowLongPtr($targetWindow, -20).ToInt64() -band 0x8) -ne 0)
+                placement = $placement
+                ownerMarker = $Marker
+                ownerProcessId = $PID
+                ownerStartTicks = $bridgeStartTicks
+              }
+              Write-SavedWindow $saved
+            } elseif (-not $ownsWindow -and $hostActive) {
+              $saved | Add-Member -MemberType NoteProperty -Name ownerMarker -Value $Marker -Force
+              $saved | Add-Member -MemberType NoteProperty -Name ownerProcessId -Value $PID -Force
+              $saved | Add-Member -MemberType NoteProperty -Name ownerStartTicks -Value $bridgeStartTicks -Force
+              Write-SavedWindow $saved
+              $behindHost = $false
+            }
+            if ([CodexWindowBridge]::IsIconic($targetWindow) -or [CodexWindowBridge]::IsZoomed($targetWindow)) {
+              [void][CodexWindowBridge]::ShowWindowAsync($targetWindow, 9)
+              Start-Sleep -Milliseconds 200
+            }
+            $needsRaise = -not [CodexWindowBridge]::IsAbove($targetWindow, $hostWindow)
+            $order = if ($needsRaise) { [IntPtr](-1) } else { [IntPtr]::Zero }
+            if (-not [CodexWindowBridge]::SetWindowPos($targetWindow, $order, [int]$bounds.Left, [int]$bounds.Top, [int]$bounds.Width, [int]$bounds.Height, 0x0050)) {
+              throw "无法定位 Codex 窗口（Windows 错误 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())）。"
+            }
+            if ($needsRaise -and -not [CodexWindowBridge]::SetWindowPos($targetWindow, [IntPtr](-2), 0, 0, 0, 0, 0x0013)) {
+              throw '无法还原 Codex 窗口的临时置顶状态。'
+            }
+            $behindHost = $false
+          } elseif ($ownsWindow -and -not $behindHost) {
+            if (-not [CodexWindowBridge]::SetWindowPos($targetWindow, $hostWindow, 0, 0, 0, 0, 0x0013)) {
+              throw "无法调整 Codex 窗口层级（Windows 错误 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())）。"
+            }
+            $behindHost = $true
           }
-          if ($needsRaise -and -not [CodexWindowBridge]::SetWindowPos($targetWindow, [IntPtr](-2), 0, 0, 0, 0, 0x0013)) {
-            throw '无法还原 Codex 窗口的临时置顶状态。'
-          }
-          $behindHost = $false
+        } finally {
+          $mutex.ReleaseMutex()
+          $hasLock = $false
         }
-      } elseif (-not $behindHost) {
-        if (-not [CodexWindowBridge]::SetWindowPos($targetWindow, $hostWindow, 0, 0, 0, 0, 0x0013)) {
-          throw "无法调整 Codex 窗口层级（Windows 错误 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())）。"
-        }
-        $behindHost = $true
       }
     }
     Start-Sleep -Milliseconds 200
@@ -301,8 +370,23 @@ try {
   $exitCode = 1
   Write-BridgeEvent 'error' $_.Exception.Message
 } finally {
+  if (-not $Recover -and -not $hasLock) {
+    try { $hasLock = $mutex.WaitOne(3000) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+    if (-not $hasLock) {
+      $exitCode = 1
+      try { Write-BridgeEvent 'error' '无法取得窗口恢复锁，请稍后运行恢复命令。' } catch {}
+    }
+  }
   if ($hasLock) {
-    try { Restore-SavedWindow } catch { $exitCode = 1; Write-BridgeEvent 'error' $_.Exception.Message }
+    try {
+      if (-not $Recover) {
+        $saved = Read-SavedWindow
+        if ($saved -and (($saved.ownerMarker -eq $Marker -and [int]$saved.ownerProcessId -eq $PID) -or
+            -not (Test-SavedOwnerAlive $saved))) {
+          Restore-SavedWindow
+        }
+      }
+    } catch { $exitCode = 1; Write-BridgeEvent 'error' $_.Exception.Message }
     $mutex.ReleaseMutex()
   }
   $mutex.Dispose()
