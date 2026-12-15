@@ -10,14 +10,28 @@ const vm = require('node:vm');
 function loadExtension(platform = 'win32') {
   const commands = new Map();
   const panels = [];
+  const views = [];
   const children = [];
   const errors = [];
   const vscode = {
     ViewColumn: { Active: -1 },
+    TreeItemCollapsibleState: { None: 0 },
     workspace: { fs: { createDirectory: async () => {} } },
     window: {
       showErrorMessage: (message) => errors.push(message),
       showInformationMessage: () => {},
+      createTreeView: (id, options) => {
+        const view = {
+          id,
+          provider: options.treeDataProvider,
+          visible: false,
+          onDidChangeVisibility: (handler) => { view.onVisibility = handler; return { dispose() {} }; },
+          setVisible: (visible) => { view.visible = visible; view.onVisibility({ visible }); },
+          dispose() {}
+        };
+        views.push(view);
+        return view;
+      },
       createWebviewPanel: () => {
         const panel = {
           visible: true,
@@ -27,7 +41,8 @@ function loadExtension(platform = 'win32') {
           },
           onDidChangeViewState: (handler) => { panel.onView = handler; },
           onDidDispose: (handler) => { panel.onDispose = handler; },
-          reveal: () => {},
+          revealCount: 0,
+          reveal: () => { panel.revealCount++; },
           dispose: () => { panel.onDispose(); },
           setVisible: (visible) => { panel.visible = visible; panel.onView({ webviewPanel: panel }); }
         };
@@ -68,10 +83,44 @@ function loadExtension(platform = 'win32') {
     process: { platform, pid: 1234, env: {} }
   }, { filename: 'extension.js' });
   module.exports.activate({ extensionPath: 'C:\\extension', globalStorageUri: { fsPath: 'C:\\state' }, subscriptions: [] });
-  return { extension: module.exports, commands, panels, children, errors };
+  return { extension: module.exports, commands, panels, views, children, errors };
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test('活动栏图标关联可用的 Codex 启动视图', () => {
+  const root = path.join(__dirname, '..');
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const container = manifest.contributes.viewsContainers?.activitybar?.find((entry) => entry.id === 'codexDesktopActivity');
+  assert.ok(container, 'VS Code 活动栏必须注册 Codex 入口');
+  assert.ok(manifest.contributes.views?.[container.id]?.some((view) => view.id === 'codexDesktopLauncher'));
+  assert.ok(manifest.activationEvents.includes('onView:codexDesktopLauncher'));
+  assert.match(fs.readFileSync(path.join(root, container.icon), 'utf8'), /<svg\b/);
+});
+
+test('显示活动栏视图时打开 Codex，并在再次选择时复用标签', async () => {
+  const env = loadExtension();
+  assert.equal(env.views.length, 1, '扩展必须注册活动栏启动视图');
+  const view = env.views[0];
+  assert.equal(view.id, 'codexDesktopLauncher');
+  assert.equal(env.panels.length, 0, '未打开入口时不应创建标签');
+  view.setVisible(true);
+  await settle();
+  assert.equal(env.panels.length, 1, '选择活动栏图标应打开 Codex 标签');
+  view.setVisible(false);
+  view.setVisible(true);
+  await settle();
+  assert.equal(env.panels.length, 1, '重复选择不应创建重复标签');
+  assert.equal(env.panels[0].revealCount, 1);
+  const item = view.provider.getChildren()[0];
+  assert.equal(item.command.command, 'codexDesktop.open');
+  assert.equal(typeof env.commands.get(item.command.command), 'function');
+  env.panels[0].dispose();
+  await env.commands.get(item.command.command)();
+  assert.equal(env.panels.length, 2, '保持侧栏打开时，启动项也应能重新打开标签');
+  env.panels[1].dispose();
+  await env.extension.deactivate();
+});
 
 test('面板启动一次助手，切换标签并在关闭时恢复', async () => {
   const env = loadExtension();

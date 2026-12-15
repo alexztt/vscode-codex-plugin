@@ -220,6 +220,24 @@ function activate(context) {
       }
     })
   );
+
+  const launcher = vscode.window.createTreeView('codexDesktopLauncher', {
+    treeDataProvider: {
+      getChildren: () => [{
+        label: '打开 Codex 桌面',
+        collapsibleState: vscode.TreeItemCollapsibleState.None,
+        command: { command: 'codexDesktop.open', title: '打开 Codex 桌面' }
+      }],
+      getTreeItem: (item) => item
+    }
+  });
+  const openFromLauncher = () => {
+    openPanel().catch((error) => vscode.window.showErrorMessage(`Codex 桌面：${error.message}`));
+  };
+  context.subscriptions.push(launcher, launcher.onDidChangeVisibility(({ visible }) => {
+    if (visible) openFromLauncher();
+  }));
+  if (launcher.visible) openFromLauncher();
 }
 
 async function deactivate() {

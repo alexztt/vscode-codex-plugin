@@ -17,10 +17,12 @@ VS Code 没有提供将其他桌面程序作为编辑器控件嵌入的公开接
 
 1. 从 [GitHub Releases](https://github.com/AlexZhangT/vscode-codex-plugin/releases/latest) 下载最新版 VSIX，在 VS Code 的扩展视图中选择“从 VSIX 安装…”。也可使用 `code --install-extension 文件路径.vsix`。
 2. 打开 Codex 桌面应用，并确保只有一个 Codex 主窗口。
-3. 在每个需要使用 Codex 的 VS Code 窗口中按 `Ctrl+Shift+P`，运行 **Codex 桌面：在编辑区显示**。切换这些窗口时，Codex 会自动跟随。
+3. 在每个需要使用 Codex 的 VS Code 窗口中，点击左侧活动栏的 **Codex 桌面** 图标，打开 Codex 标签。切换这些窗口时，Codex 会自动跟随。也可以按 `Ctrl+Shift+P`，运行 **Codex 桌面：在编辑区显示**。
 4. 关闭当前“Codex 桌面”编辑器标签，即可恢复 Codex 的独立窗口。若未找到 Codex，打开 Codex 后点击面板中的“重新连接”。
 
 从旧版本升级后，请重新加载所有已打开的 VS Code 窗口，避免旧版窗口助手继续占用连接。
+
+如果左侧没有看到图标，可在活动栏空白处右键，勾选 **Codex 桌面**。
 
 ## 恢复窗口
 

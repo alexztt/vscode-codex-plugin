@@ -2,7 +2,7 @@
   "name": "codex-desktop-in-vscode",
   "displayName": "Codex Desktop in VS Code",
   "description": "在 VS Code 编辑区显示已运行的 Windows 版 Codex 桌面窗口。",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "local",
   "engines": {
     "vscode": "^1.90.0"
@@ -15,9 +15,27 @@
   },
   "activationEvents": [
     "onCommand:codexDesktop.open",
-    "onCommand:codexDesktop.restore"
+    "onCommand:codexDesktop.restore",
+    "onView:codexDesktopLauncher"
   ],
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codexDesktopActivity",
+          "title": "Codex 桌面",
+          "icon": "media/codex-desktop.svg"
+        }
+      ]
+    },
+    "views": {
+      "codexDesktopActivity": [
+        {
+          "id": "codexDesktopLauncher",
+          "name": "Codex 桌面"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "codexDesktop.open",
