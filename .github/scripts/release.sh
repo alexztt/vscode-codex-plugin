@@ -14,8 +14,12 @@ tag="v$version"
 asset="codex-desktop-in-vscode-$version.vsix"
 prerelease=false
 if [[ "${version%%+*}" == *-* ]]; then prerelease=true; fi
-error_file="$(mktemp)"
-trap 'rm -f -- "$error_file"' EXIT
+owner="${GITHUB_REPOSITORY%%/*}"
+repository="${GITHUB_REPOSITORY#*/}"
+if [[ -z "$owner" || -z "$repository" || "$repository" == "$GITHUB_REPOSITORY" || "$repository" == */* ]]; then
+  echo 'GITHUB_REPOSITORY 的格式不正确。' >&2
+  exit 1
+fi
 
 if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
   echo '当前检出提交与发布目标不一致。' >&2
@@ -24,14 +28,45 @@ fi
 
 release_json=''
 release_exists=false
-if release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$error_file")"; then
-  release_exists=true
-else
-  if ! grep -q '(HTTP 404)' "$error_file"; then
-    cat "$error_file" >&2
-    exit 1
+lookup_release() {
+  local response release_id
+  if ! response="$(gh api graphql \
+    -f 'query=query($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { release(tagName: $tag) { databaseId } } }' \
+    -f "owner=$owner" -f "name=$repository" -f "tag=$tag")"; then
+    return 1
   fi
-fi
+  if ! release_id="$(printf '%s' "$response" | node -e '
+    const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    if (result.errors?.length || !result.data?.repository || !("release" in result.data.repository)) {
+      throw new Error("无法查询 GitHub Release。");
+    }
+    const release = result.data.repository.release;
+    if (release === null) process.exit(0);
+    if (!Number.isSafeInteger(release.databaseId) || release.databaseId <= 0) throw new Error("Release ID 无效。");
+    process.stdout.write(String(release.databaseId));
+  ')"; then
+    return 1
+  fi
+  if [[ -n "$release_id" ]]; then
+    if ! release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id")"; then return 1; fi
+    release_exists=true
+  else
+    release_json=''
+    release_exists=false
+  fi
+}
+
+require_release() {
+  for attempt in 1 2 3 4 5; do
+    lookup_release
+    if [[ "$release_exists" == true ]]; then return 0; fi
+    sleep 1
+  done
+  echo "无法找到 Release $tag。" >&2
+  return 1
+}
+
+lookup_release
 
 release_field() {
   printf '%s' "$release_json" | node -e '
@@ -44,6 +79,7 @@ release_field() {
     const value = {
       draft: release.draft,
       prerelease: release.prerelease,
+      tag: release.tag_name,
       target: release.target_commitish,
       assetCount: assets.length,
       assetState: assets[0]?.state || "",
@@ -55,6 +91,10 @@ release_field() {
 }
 
 if [[ "$release_exists" == true ]]; then
+  if [[ "$(release_field tag)" != "$tag" ]]; then
+    echo 'GitHub 返回的 Release 标签不一致。' >&2
+    exit 1
+  fi
   asset_count="$(release_field assetCount)"
   if (( asset_count > 1 )); then
     echo 'Release 中存在重复的 VSIX 附件，请人工检查。' >&2
@@ -92,11 +132,11 @@ if [[ "$release_exists" == false ]]; then
   prerelease_option=()
   if [[ "$prerelease" == true ]]; then prerelease_option+=(--prerelease); fi
   gh release create "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --draft --generate-notes "${prerelease_option[@]}"
-  release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+  require_release
 else
   if [[ "$(release_field assetCount)" == 0 ]]; then
     gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY"
-    release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+    require_release
   fi
 fi
 
@@ -111,7 +151,7 @@ fi
 
 if [[ "$(release_field draft)" == true ]]; then
   gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
-  release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+  require_release
 fi
 if [[ "$(release_field draft)" != false || "$(release_field assetDigest)" != "$digest" ]]; then
   echo "Release $tag 发布后的状态不符合预期。" >&2

@@ -28,10 +28,20 @@ function asset(file) {
 }
 if (args[0] === 'api') {
   if (state.apiError) { process.stderr.write('gh: ' + state.apiError + ' (HTTP ' + state.apiError + ')\\n'); process.exit(1); }
-  if (!state.release) { process.stderr.write('gh: Not Found (HTTP 404)\\n'); process.exit(1); }
-  process.stdout.write(JSON.stringify(state.release));
+  if (args[1] === 'graphql') {
+    const fields = {};
+    for (let i = 2; i < args.length; i++) if (args[i] === '-f') { const field = args[++i]; const index = field.indexOf('='); fields[field.slice(0, index)] = field.slice(index + 1); }
+    const [owner, name] = process.env.GITHUB_REPOSITORY.split('/');
+    if (fields.owner !== owner || fields.name !== name || !fields.tag) { process.stderr.write('Unexpected GraphQL variables\\n'); process.exit(2); }
+    const release = state.release && state.release.tag_name === fields.tag ? { databaseId: 1 } : null;
+    process.stdout.write(JSON.stringify(state.graphqlError ? { data: { repository: null }, errors: [{ message: 'Access denied' }] } : { data: { repository: { release } } }));
+  } else if (/\\/releases\\/tags\\//.test(args[1]) && state.release && !state.release.draft) {
+    process.stdout.write(JSON.stringify(state.release));
+  } else if (/\\/releases\\/1$/.test(args[1]) && state.release) {
+    process.stdout.write(JSON.stringify(state.release));
+  } else { process.stderr.write('gh: Not Found (HTTP 404)\\n'); process.exit(1); }
 } else if (args[0] === 'release' && args[1] === 'create') {
-  state.release = { tag_name: args[2], target_commitish: args[args.indexOf('--target') + 1], draft: true, prerelease: args.includes('--prerelease'), assets: [asset(args[3])] };
+  state.release = { tag_name: args[2], target_commitish: args[args.indexOf('--target') + 1], draft: args.includes('--draft'), prerelease: args.includes('--prerelease'), assets: [asset(args[3])] };
   save();
 } else if (args[0] === 'release' && args[1] === 'upload') {
   state.release.assets.push(asset(args[3])); save();
@@ -102,6 +112,7 @@ test('新版本通过测试后创建包含 VSIX 的正式 Release', (t) => {
   const commands = fs.readFileSync(context.log, 'utf8');
   assert.match(commands, /npm test/);
   assert.match(commands, /npx .*@vscode\/vsce@4\.1\.1/);
+  assert.match(commands, /gh release create .*--draft/);
 });
 
 test('已发布且包含安装包的版本不会重复构建或修改', (t) => {
@@ -134,6 +145,16 @@ test('GitHub 查询失败时不会误认为版本不存在', (t) => {
   const result = runRelease(context);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /HTTP 403/);
+  assert.equal(JSON.parse(fs.readFileSync(context.state, 'utf8')).release, null);
+  assert.doesNotMatch(fs.readFileSync(context.log, 'utf8'), /npm |npx |release create/);
+});
+
+test('GitHub GraphQL 返回错误时不会创建版本', (t) => {
+  const context = fixture(t);
+  fs.writeFileSync(context.state, JSON.stringify({ release: null, graphqlError: true }));
+  const result = runRelease(context);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /无法查询 GitHub Release/);
   assert.equal(JSON.parse(fs.readFileSync(context.state, 'utf8')).release, null);
   assert.doesNotMatch(fs.readFileSync(context.log, 'utf8'), /npm |npx |release create/);
 });
