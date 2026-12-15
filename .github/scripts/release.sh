@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+version="$(node "$script_dir/version.cjs")"
+if [[ "${1:-}" == "version" ]]; then
+  printf '%s\n' "$version"
+  exit 0
+fi
+
+: "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+: "${GITHUB_SHA:?GITHUB_SHA is required}"
+tag="v$version"
+asset="codex-desktop-in-vscode-$version.vsix"
+prerelease=false
+if [[ "${version%%+*}" == *-* ]]; then prerelease=true; fi
+error_file="$(mktemp)"
+trap 'rm -f -- "$error_file"' EXIT
+
+if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+  echo '当前检出提交与发布目标不一致。' >&2
+  exit 1
+fi
+
+release_json=''
+release_exists=false
+if release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$error_file")"; then
+  release_exists=true
+else
+  if ! grep -q '(HTTP 404)' "$error_file"; then
+    cat "$error_file" >&2
+    exit 1
+  fi
+fi
+
+release_field() {
+  printf '%s' "$release_json" | node -e '
+    const release = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const [field, name] = process.argv.slice(1);
+    if (!Array.isArray(release.assets) || typeof release.draft !== "boolean" || typeof release.prerelease !== "boolean") {
+      throw new Error("Release 数据不完整。");
+    }
+    const assets = release.assets.filter((item) => item.name === name);
+    const value = {
+      draft: release.draft,
+      prerelease: release.prerelease,
+      target: release.target_commitish,
+      assetCount: assets.length,
+      assetState: assets[0]?.state || "",
+      assetDigest: assets[0]?.digest || ""
+    }[field];
+    if (value === undefined || value === null) throw new Error("Release 数据不完整：" + field);
+    process.stdout.write(String(value));
+  ' "$1" "$asset"
+}
+
+if [[ "$release_exists" == true ]]; then
+  asset_count="$(release_field assetCount)"
+  if (( asset_count > 1 )); then
+    echo 'Release 中存在重复的 VSIX 附件，请人工检查。' >&2
+    exit 1
+  fi
+  if [[ "$(release_field draft)" == false && "$asset_count" == 1 && "$(release_field assetState)" == uploaded ]]; then
+    echo "$tag 已发布且包含 VSIX，跳过。"
+    exit 0
+  fi
+  if [[ "$(release_field prerelease)" != "$prerelease" ]]; then
+    echo "Release $tag 的预发布状态与版本号不一致。" >&2
+    exit 1
+  fi
+fi
+
+if git show-ref --verify --quiet "refs/tags/$tag"; then
+  if [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$GITHUB_SHA" ]]; then
+    echo "标签 $tag 指向其他提交，拒绝为其上传当前构建。" >&2
+    exit 1
+  fi
+elif [[ "$release_exists" == true && "$(release_field target)" != "$GITHUB_SHA" ]]; then
+  echo "Release $tag 的目标提交与当前提交不一致。" >&2
+  exit 1
+fi
+
+npm test
+npx --yes @vscode/vsce@4.1.1 package --no-dependencies --allow-missing-repository --out "$asset"
+if [[ ! -f "$asset" ]]; then
+  echo "未生成安装包 $asset。" >&2
+  exit 1
+fi
+digest="sha256:$(sha256sum "$asset" | cut -d ' ' -f 1)"
+
+if [[ "$release_exists" == false ]]; then
+  prerelease_option=()
+  if [[ "$prerelease" == true ]]; then prerelease_option+=(--prerelease); fi
+  gh release create "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --draft --generate-notes "${prerelease_option[@]}"
+  release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+else
+  if [[ "$(release_field assetCount)" == 0 ]]; then
+    gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY"
+    release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+  fi
+fi
+
+if [[ "$(release_field prerelease)" != "$prerelease" ]]; then
+  echo "Release $tag 的预发布状态与版本号不一致。" >&2
+  exit 1
+fi
+if [[ "$(release_field assetCount)" != 1 || "$(release_field assetState)" != uploaded || "$(release_field assetDigest)" != "$digest" ]]; then
+  echo "Release $tag 的 VSIX 附件不存在或校验值不匹配，保留现有状态。" >&2
+  exit 1
+fi
+
+if [[ "$(release_field draft)" == true ]]; then
+  gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+  release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+fi
+if [[ "$(release_field draft)" != false || "$(release_field assetDigest)" != "$digest" ]]; then
+  echo "Release $tag 发布后的状态不符合预期。" >&2
+  exit 1
+fi
+echo "已发布 $tag，附件 $asset（$digest）。"

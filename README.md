@@ -15,7 +15,7 @@ VS Code 没有提供将其他桌面程序作为编辑器控件嵌入的公开接
 
 ## 安装和使用
 
-1. 在 VS Code 的扩展视图中选择“从 VSIX 安装…”，选择本项目生成的 `codex-desktop-in-vscode-0.1.1.vsix`。也可使用 `code --install-extension codex-desktop-in-vscode-0.1.1.vsix`。
+1. 从 [GitHub Releases](https://github.com/AlexZhangT/vscode-codex-plugin/releases/latest) 下载最新版 VSIX，在 VS Code 的扩展视图中选择“从 VSIX 安装…”。也可使用 `code --install-extension 文件路径.vsix`。
 2. 打开 Codex 桌面应用，并确保只有一个 Codex 主窗口。
 3. 在每个需要使用 Codex 的 VS Code 窗口中按 `Ctrl+Shift+P`，运行 **Codex 桌面：在编辑区显示**。切换这些窗口时，Codex 会自动跟随。
 4. 关闭当前“Codex 桌面”编辑器标签，即可恢复 Codex 的独立窗口。若未找到 Codex，打开 Codex 后点击面板中的“重新连接”。
@@ -31,3 +31,9 @@ VS Code 没有提供将其他桌面程序作为编辑器控件嵌入的公开接
 ## 从源码运行
 
 在 VS Code 中打开项目目录，按 `F5` 启动扩展开发宿主，然后在开发宿主中运行 **Codex 桌面：在编辑区显示**。项目运行时无需 npm 依赖。运行 `npm test` 可检查扩展启动、多窗口转移和异常恢复；原生窗口测试在 Windows 上运行。
+
+## 发布新版本
+
+将 `package.json` 的 `version` 更新为尚未发布的语义化版本号，提交并推送到 `main` 后，GitHub Actions 会自动测试、打包 VSIX，并在校验附件后创建或完成对应的 Release。预发布版本会标记为 prerelease；已发布且包含安装包的版本不会被覆盖。
+
+自动发布使用 Linux 运行环境，Windows 原生窗口测试会跳过；发布前仍需在 Windows 上运行 `npm test` 并验证实际窗口操作。如果已有标签指向其他提交或草稿附件校验失败，流程会停止，需先检查对应版本。
