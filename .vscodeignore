@@ -1,0 +1,6 @@
+.probe/**
+.vscode/**
+.gitignore
+.gitattributes
+test/**
+*.vsix
