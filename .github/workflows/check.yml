@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
@@ -23,6 +27,15 @@ jobs:
         with:
           node-version: '24'
       - name: 验证插件和原生助手
-        run: npm test
+        shell: bash
+        run: |
+          set +e
+          npm test > "$RUNNER_TEMP/plugin-test.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/plugin-test.log"
+          if [ "$result" -ne 0 ]; then
+            node -e 'const text = require("node:fs").readFileSync(process.argv[1], "utf8"); console.log("::error::" + text.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A"));' "$RUNNER_TEMP/plugin-test.log"
+            exit "$result"
+          fi
       - name: 验证发布流程
         run: node --test test/release.test.cjs
