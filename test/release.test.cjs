@@ -65,7 +65,7 @@ function fixture(t, version = '0.2.0') {
   });
   const bin = path.join(directory, 'bin');
   fs.mkdirSync(bin);
-  fs.writeFileSync(path.join(bin, 'codex-window-bridge'), 'simulated native helper', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'codex-window-bridge'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   git(directory, ['init', '-q', '--initial-branch=main']);
   fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ version }));
   git(directory, ['add', 'package.json']);
