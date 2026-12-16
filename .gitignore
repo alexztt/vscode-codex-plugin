@@ -1,3 +1,4 @@
 .probe/
 node_modules/
 *.vsix
+bin/

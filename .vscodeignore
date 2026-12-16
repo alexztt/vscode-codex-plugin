@@ -4,4 +4,7 @@
 .gitignore
 .gitattributes
 test/**
+docs/**
+scripts/macos/**
+scripts/build-macos.cjs
 *.vsix

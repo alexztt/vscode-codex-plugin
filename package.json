@@ -1,7 +1,7 @@
 {
   "name": "codex-desktop-in-vscode",
   "displayName": "Codex Desktop in VS Code",
-  "description": "在 VS Code 编辑区显示已运行的 Windows 版 Codex 桌面窗口。",
+  "description": "在 Windows 和 macOS 的 VS Code 编辑区显示已运行的 Codex 桌面窗口。",
   "version": "0.1.2",
   "publisher": "local",
   "engines": {
@@ -11,7 +11,8 @@
   "extensionKind": ["ui"],
   "main": "./src/extension.js",
   "scripts": {
-    "test": "node --test test/extension.test.cjs test/multi-window.test.cjs"
+    "test": "node --test test/extension.test.cjs test/multi-window.test.cjs test/macos.test.cjs test/macos-window.test.cjs",
+    "build:macos": "node scripts/build-macos.cjs"
   },
   "activationEvents": [
     "onCommand:codexDesktop.open",

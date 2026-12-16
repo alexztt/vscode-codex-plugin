@@ -27,8 +27,29 @@ jobs:
         id: version
         run: printf 'version=%s\n' "$(bash .github/scripts/release.sh version)" >> "$GITHUB_OUTPUT"
 
-  release:
+  macos:
     needs: version
+    runs-on: macos-15
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 配置 Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: 测试并构建 macOS 通用助手
+        run: npm test
+      - name: 验证 macOS 发布流程
+        run: node --test test/release.test.cjs
+      - name: 保存 macOS 助手
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-window-bridge
+          path: bin/codex-window-bridge
+          if-no-files-found: error
+
+  release:
+    needs: [version, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -44,6 +65,13 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+      - name: 下载 macOS 助手
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos-window-bridge
+          path: bin
+      - name: 恢复助手执行权限
+        run: chmod +x bin/codex-window-bridge
       - name: 创建或完成 Release
         env:
           GH_TOKEN: ${{ github.token }}

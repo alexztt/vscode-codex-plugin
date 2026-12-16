@@ -13,6 +13,7 @@ function loadExtension(platform = 'win32') {
   const views = [];
   const children = [];
   const errors = [];
+  const posts = [];
   const vscode = {
     ViewColumn: { Active: -1 },
     TreeItemCollapsibleState: { None: 0 },
@@ -37,7 +38,7 @@ function loadExtension(platform = 'win32') {
           visible: true,
           webview: {
             onDidReceiveMessage: (handler) => { panel.onMessage = handler; },
-            postMessage: () => {}
+            postMessage: (message) => posts.push(message)
           },
           onDidChangeViewState: (handler) => { panel.onView = handler; },
           onDidDispose: (handler) => { panel.onDispose = handler; },
@@ -53,8 +54,11 @@ function loadExtension(platform = 'win32') {
     commands: { registerCommand: (name, handler) => { commands.set(name, handler); return { dispose() {} }; } }
   };
 
-  function spawn(_command, _args, options) {
+  function spawn(command, args, options) {
     const child = new EventEmitter();
+    child.command = command;
+    child.args = args;
+    child.options = options;
     child.messages = [];
     child.stdin = new EventEmitter();
     child.stdin.writable = true;
@@ -83,7 +87,7 @@ function loadExtension(platform = 'win32') {
     process: { platform, pid: 1234, env: {} }
   }, { filename: 'extension.js' });
   module.exports.activate({ extensionPath: 'C:\\extension', globalStorageUri: { fsPath: 'C:\\state' }, subscriptions: [] });
-  return { extension: module.exports, commands, panels, views, children, errors };
+  return { extension: module.exports, commands, panels, views, children, errors, posts };
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -146,12 +150,57 @@ test('面板启动一次助手，切换标签并在关闭时恢复', async () =>
   await env.extension.deactivate();
 });
 
-test('非 Windows 系统明确拒绝启动窗口助手', async () => {
+test('不支持的系统明确拒绝启动窗口助手', async () => {
   const env = loadExtension('linux');
   await env.commands.get('codexDesktop.open')();
   assert.equal(env.panels.length, 0);
   assert.equal(env.children.length, 0);
-  assert.match(env.errors[0], /仅支持 Windows/);
+  assert.match(env.errors[0], /Windows 和 macOS/);
+});
+
+test('macOS 启动打包的原生助手，并复用可见性和停止协议', async () => {
+  const env = loadExtension('darwin');
+  await env.commands.get('codexDesktop.open')();
+  assert.equal(env.panels.length, 1);
+  const panel = env.panels[0];
+  panel.onMessage({ type: 'ready' });
+  await settle();
+  const child = env.children[0];
+  assert.match(child.command, /bin[\\/]codex-window-bridge$/);
+  assert.equal(child.options.env.CODEX_EMBED_HOST_PID, '1234');
+  assert.match(child.options.env.CODEX_EMBED_MARKER, /^codex-desktop-host-/);
+  panel.setVisible(false);
+  panel.setVisible(true);
+  assert.deepEqual(child.messages.slice(-2), [
+    { type: 'visibility', visible: false },
+    { type: 'visibility', visible: true }
+  ]);
+  await env.commands.get('codexDesktop.restore')();
+  assert.deepEqual(child.messages.at(-1), { type: 'stop' });
+  await env.extension.deactivate();
+});
+
+test('macOS 恢复命令可在没有标签时启动恢复助手', async () => {
+  const env = loadExtension('darwin');
+  await env.commands.get('codexDesktop.restore')();
+  assert.equal(env.children.length, 1);
+  assert.match(env.children[0].command, /bin[\\/]codex-window-bridge$/);
+  assert.equal(env.children[0].recoverOnly, true);
+});
+
+test('macOS 助手缺失时给出安装和源码构建说明', async () => {
+  const env = loadExtension('darwin');
+  await env.commands.get('codexDesktop.open')();
+  assert.equal(env.panels.length, 1);
+  env.panels[0].onMessage({ type: 'ready' });
+  await settle();
+  env.children[0].emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }));
+  await settle();
+  assert.match(env.errors.join('\n'), /macOS/);
+  assert.match(env.errors.join('\n'), /npm run build:macos/);
+  assert.match(env.posts.at(-1).message, /npm run build:macos/);
+  assert.equal(env.children[1].recoverOnly, true);
+  await env.extension.deactivate();
 });
 
 test('窗口助手异常退出时尝试恢复已保存的窗口状态', async () => {

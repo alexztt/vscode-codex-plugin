@@ -65,6 +65,7 @@ function fixture(t, version = '0.2.0') {
   });
   const bin = path.join(directory, 'bin');
   fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'codex-window-bridge'), 'simulated native helper', { mode: 0o755 });
   git(directory, ['init', '-q', '--initial-branch=main']);
   fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ version }));
   git(directory, ['add', 'package.json']);
@@ -114,6 +115,16 @@ test('新版本通过测试后创建包含 VSIX 的正式 Release', (t) => {
   assert.match(commands, /npm test/);
   assert.match(commands, /npx .*@vscode\/vsce@4\.1\.1/);
   assert.match(commands, /gh release create .*--draft/);
+});
+
+test('缺少 macOS 助手时拒绝构建或发布不完整的 VSIX', (t) => {
+  const context = fixture(t);
+  fs.unlinkSync(path.join(context.directory, 'bin/codex-window-bridge'));
+  const result = runRelease(context);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /macOS 窗口助手/);
+  assert.equal(JSON.parse(fs.readFileSync(context.state, 'utf8')).release, null);
+  assert.doesNotMatch(fs.readFileSync(context.log, 'utf8'), /npx |release create|release upload/);
 });
 
 test('已发布且包含安装包的版本不会重复构建或修改', (t) => {

@@ -18,14 +18,7 @@ function send(child, message) {
 }
 
 function launchBridge({ marker = '', recoverOnly = false, stdio }) {
-  const bootstrap = '$source = [System.IO.File]::ReadAllText($env:CODEX_EMBED_SCRIPT, [System.Text.Encoding]::UTF8); ' +
-    '& ([ScriptBlock]::Create($source)) -Marker $env:CODEX_EMBED_MARKER ' +
-    '-HostPid ([int]$env:CODEX_EMBED_HOST_PID) -StatePath $env:CODEX_EMBED_STATE_PATH ' +
-    '-Recover:($env:CODEX_EMBED_RECOVER -eq "1")';
-  return spawn('powershell.exe', [
-    '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
-    Buffer.from(bootstrap, 'utf16le').toString('base64')
-  ], {
+  const options = {
     windowsHide: true,
     stdio,
     env: {
@@ -36,7 +29,18 @@ function launchBridge({ marker = '', recoverOnly = false, stdio }) {
       CODEX_EMBED_STATE_PATH: statePath(),
       CODEX_EMBED_RECOVER: recoverOnly ? '1' : '0'
     }
-  });
+  };
+  if (process.platform === 'darwin') {
+    return spawn(path.join(extensionContext.extensionPath, 'bin', 'codex-window-bridge'), [], options);
+  }
+  const bootstrap = '$source = [System.IO.File]::ReadAllText($env:CODEX_EMBED_SCRIPT, [System.Text.Encoding]::UTF8); ' +
+    '& ([ScriptBlock]::Create($source)) -Marker $env:CODEX_EMBED_MARKER ' +
+    '-HostPid ([int]$env:CODEX_EMBED_HOST_PID) -StatePath $env:CODEX_EMBED_STATE_PATH ' +
+    '-Recover:($env:CODEX_EMBED_RECOVER -eq "1")';
+  return spawn('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(bootstrap, 'utf16le').toString('base64')
+  ], options);
 }
 
 function statePath() {
@@ -113,11 +117,17 @@ async function startBridge(panel, marker) {
     }
   });
   child.stderr.resume();
-  child.on('error', (error) => {
+  child.on('error', async (error) => {
+    if (bridge === session) bridge = undefined;
+    session.errorReported = true;
     if (currentPanel === panel) {
-      panel.webview.postMessage({ type: 'error', message: `无法启动 Windows 窗口助手：${error.message}` });
-      vscode.window.showErrorMessage(`Codex 桌面：无法启动 Windows 窗口助手：${error.message}`);
+      const message = process.platform === 'darwin' && error.code === 'ENOENT'
+        ? 'macOS 窗口助手缺失，请重新安装扩展；从源码运行时请先执行 npm run build:macos。'
+        : `无法启动 ${process.platform === 'darwin' ? 'macOS' : 'Windows'} 窗口助手：${error.message}`;
+      panel.webview.postMessage({ type: 'error', message });
+      vscode.window.showErrorMessage(`Codex 桌面：${message}`);
     }
+    if (!session.expected) await recover().catch(() => false);
   });
   child.once('exit', async (code) => {
     if (bridge === session) bridge = undefined;
@@ -176,8 +186,8 @@ function panelHtml(panel, marker) {
 }
 
 async function openPanel() {
-  if (process.platform !== 'win32') {
-    vscode.window.showErrorMessage('Codex 桌面嵌入目前仅支持 Windows。');
+  if (process.platform !== 'win32' && process.platform !== 'darwin') {
+    vscode.window.showErrorMessage('Codex 桌面嵌入目前仅支持 Windows 和 macOS。');
     return;
   }
   if (currentPanel) {
@@ -214,7 +224,7 @@ function activate(context) {
       if (currentPanel) {
         currentPanel.dispose();
         await stopping;
-      } else if (process.platform === 'win32') {
+      } else if (process.platform === 'win32' || process.platform === 'darwin') {
         const restored = await recover();
         vscode.window.showInformationMessage(restored ? '已尝试恢复 Codex 独立窗口。' : '无法恢复 Codex 窗口，请确认应用仍在运行。');
       }

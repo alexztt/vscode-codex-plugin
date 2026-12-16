@@ -145,18 +145,23 @@ if [[ "$tag_found" == false && "$release_exists" == true && "$(release_field tar
   exit 1
 fi
 
+if [[ ! -x bin/codex-window-bridge ]]; then
+  echo '缺少可执行的 macOS 窗口助手，请先在 macOS 上运行 npm run build:macos。' >&2
+  exit 1
+fi
+
 npm test
 npx --yes @vscode/vsce@4.1.1 package --no-dependencies --allow-missing-repository --out "$asset"
 if [[ ! -f "$asset" ]]; then
   echo "未生成安装包 $asset。" >&2
   exit 1
 fi
-digest="sha256:$(sha256sum "$asset" | cut -d ' ' -f 1)"
+digest="$(node -e 'const fs = require("node:fs"); const crypto = require("node:crypto"); process.stdout.write("sha256:" + crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"));' "$asset")"
 
 if [[ "$release_exists" == false ]]; then
-  prerelease_option=()
-  if [[ "$prerelease" == true ]]; then prerelease_option+=(--prerelease); fi
-  gh release create "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --draft --generate-notes "${prerelease_option[@]}"
+  release_options=(--draft --generate-notes)
+  if [[ "$prerelease" == true ]]; then release_options+=(--prerelease); fi
+  gh release create "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" "${release_options[@]}"
   require_release
 else
   if [[ "$(release_field assetCount)" == 0 ]]; then
@@ -183,4 +188,4 @@ if [[ "$(release_field draft)" != false || "$(release_field assetDigest)" != "$d
   echo "Release $tag 发布后的状态不符合预期。" >&2
   exit 1
 fi
-echo "已发布 $tag，附件 $asset（$digest）。"
+echo "已发布 ${tag}，附件 ${asset}（${digest}）。"
