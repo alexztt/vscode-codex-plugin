@@ -117,7 +117,7 @@ print(readable)`], { encoding: 'utf8', timeout: 15000 });
   await waitFor('定位第一个编辑区', () => {
     const error = first.events.find((event) => event.type === 'error');
     if (error) throw new Error(error.message);
-    return matches('first');
+    return matches('first') && first.events.some((event) => event.type === 'status' && event.message.includes('已连接'));
   }).catch((error) => {
     t.diagnostic(JSON.stringify({ bridge: first.events, errors: first.errors, host: host.events.at(-1), target: target.events.at(-1), state: readState() }));
     throw error;

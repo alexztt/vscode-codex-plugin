@@ -27,6 +27,11 @@ struct StateTests {
         try expect(!claimed.owns(marker: "first", owner: owner), "旧窗口不得继续管理目标")
 
         let frame = WindowFrame(x: 100, y: 100, width: 900, height: 700)
+        try expect(frame.matches(WindowFrame(x: 101, y: 99, width: 901, height: 700)), "允许窗口坐标取整")
+        try expect(!frame.matches(WindowFrame(x: 100, y: 100, width: 1000, height: 700)), "尺寸不匹配不能视为已显示")
+        try expect(WindowOrder.isAbove(target: 2, host: 1, ordered: [2, 1]), "目标在宿主前方才已显示")
+        try expect(!WindowOrder.isAbove(target: 2, host: 1, ordered: [1, 2]), "位于宿主后方不能视为已显示")
+        try expect(!WindowOrder.isAbove(target: 2, host: 1, ordered: [2]), "缺少宿主信息不能确认显示")
         try expect(BridgeAction.decide(visible: true, hostActive: true, targetActive: false,
                                       ownsWindow: false, frame: frame) == .follow, "前台 VS Code 可接管")
         try expect(BridgeAction.decide(visible: true, hostActive: false, targetActive: true,

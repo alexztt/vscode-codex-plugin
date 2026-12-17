@@ -131,8 +131,8 @@ async function startBridge(panel, marker) {
   });
   child.once('exit', async (code) => {
     if (bridge === session) bridge = undefined;
-    if (!session.expected && code !== 0) {
-      await recover();
+    if (!session.expected) {
+      if (code !== 0) await recover();
       if (currentPanel === panel && !session.errorReported) {
         panel.webview.postMessage({ type: 'error', message: '窗口助手已退出；请检查 Codex 是否仍在运行，然后重新连接。' });
       }

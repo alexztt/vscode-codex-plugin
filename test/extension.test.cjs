@@ -216,3 +216,18 @@ test('窗口助手异常退出时尝试恢复已保存的窗口状态', async ()
   assert.equal(env.children[1].recoverOnly, true);
   await env.extension.deactivate();
 });
+
+test('窗口助手意外以零退出码结束时清除已连接状态', async () => {
+  const env = loadExtension('darwin');
+  await env.commands.get('codexDesktop.open')();
+  env.panels[0].onMessage({ type: 'ready' });
+  await settle();
+  const child = env.children[0];
+  child.stdout.emit('data', '{"type":"status","message":"已连接 Codex。"}\n');
+  assert.equal(env.posts.at(-1).message, '已连接 Codex。');
+  child.emit('exit', 0);
+  await settle();
+  assert.equal(env.posts.at(-1).type, 'error');
+  assert.match(env.posts.at(-1).message, /窗口助手已退出/);
+  await env.extension.deactivate();
+});

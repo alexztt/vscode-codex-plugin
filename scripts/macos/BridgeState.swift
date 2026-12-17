@@ -33,6 +33,18 @@ struct WindowFrame: Codable, Equatable {
     var isUsable: Bool {
         x.isFinite && y.isFinite && width.isFinite && height.isFinite && width >= 100 && height >= 100
     }
+
+    func matches(_ other: WindowFrame) -> Bool {
+        abs(x - other.x) < 2 && abs(y - other.y) < 2 &&
+        abs(width - other.width) < 2 && abs(height - other.height) < 2
+    }
+}
+
+enum WindowOrder {
+    static func isAbove(target: UInt32, host: UInt32, ordered: [UInt32]) -> Bool {
+        guard let targetIndex = ordered.firstIndex(of: target), let hostIndex = ordered.firstIndex(of: host) else { return false }
+        return targetIndex < hostIndex
+    }
 }
 
 struct SavedWindow: Codable {

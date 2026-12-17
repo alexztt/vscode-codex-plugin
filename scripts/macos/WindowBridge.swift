@@ -58,8 +58,7 @@ func windowID(_ window: AXUIElement, pid: Int32, info: [[String: Any]]) -> UInt3
               ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
               let bounds = $0[kCGWindowBounds as String] as? NSDictionary,
               let rect = CGRect(dictionaryRepresentation: bounds) else { return false }
-        return abs(rect.minX - frame.x) < 2 && abs(rect.minY - frame.y) < 2 &&
-               abs(rect.width - frame.width) < 2 && abs(rect.height - frame.height) < 2
+        return frame.matches(WindowFrame(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height))
     }
     guard matches.count == 1 else { return nil }
     return (matches[0][kCGWindowNumber as String] as? NSNumber)?.uint32Value
@@ -110,10 +109,19 @@ struct HostDocument {
 
     var isActive: Bool {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              attribute(window, kAXMinimizedAttribute) as? Bool != true,
-              let focused = attribute(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute),
-              CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
-        return CFEqual(focused, window)
+              attribute(window, kAXMinimizedAttribute) as? Bool != true else { return false }
+        let application = AXUIElementCreateApplication(pid)
+        for name in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            if let focused = attribute(application, name), CFGetTypeID(focused) == AXUIElementGetTypeID(), CFEqual(focused, window) { return true }
+        }
+        let info = windowInfo()
+        guard let hostID = windowID(window, pid: pid, info: info) else { return false }
+        let front = info.first {
+            ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+            ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 &&
+            ($0[kCGWindowIsOnscreen as String] as? Bool) == true
+        }
+        return (front?[kCGWindowNumber as String] as? NSNumber)?.uint32Value == hostID
     }
 }
 
@@ -152,7 +160,8 @@ final class WindowBridge {
     private let targetID: UInt32
     private var host: HostDocument?
     private var waitingSince = Date()
-    private var connected = false
+    private var lastStatus = ""
+    private var displayWaitingSince: Date?
     private var wasVisible = true
 
     init(marker: String, owner: ProcessIdentity, store: StateStore) throws {
@@ -200,10 +209,6 @@ final class WindowBridge {
         if let host = host, attribute(host.window, "AXFullScreen") as? Bool == true {
             throw BridgeFailure("请先退出 VS Code 全屏模式，再重新连接 Codex。")
         }
-        if host != nil && !connected {
-            connected = true
-            bridgeEvent("status", "已连接 Codex。切换 VS Code 窗口时会自动转移。")
-        }
         _ = try store.withLock {
             var saved = try store.read()
             if let previous = saved, previous.target != target || previous.windowID != targetID {
@@ -236,17 +241,52 @@ final class WindowBridge {
                     try setAttribute(targetWindow, kAXMinimizedAttribute, kCFBooleanFalse)
                 }
                 try setFrame(targetWindow, frame!)
+                let info = windowInfo()
+                let hostID = host.flatMap { windowID($0.window, pid: $0.pid, info: info) }
+                let ordered = info.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
+                let aboveHost = hostID.map { WindowOrder.isAbove(target: targetID, host: $0, ordered: ordered) } ?? false
                 if hostActive {
-                    let result = AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
-                    if result != .success { throw BridgeFailure("无法将 Codex 窗口显示在编辑区。") }
+                    if !aboveHost {
+                        let result = AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
+                        if result != .success { throw BridgeFailure("无法将 Codex 窗口显示在编辑区。") }
+                        let raised = windowInfo().compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
+                        if let hostID = hostID, !WindowOrder.isAbove(target: targetID, host: hostID, ordered: raised) {
+                            try setAttribute(targetApplication, kAXFrontmostAttribute, kCFBooleanTrue)
+                        }
+                    }
+                }
+                let currentInfo = windowInfo()
+                let currentOrder = currentInfo.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
+                let onScreen = currentInfo.first { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == targetID }?[kCGWindowIsOnscreen as String] as? Bool == true
+                let displayed = onScreen && windowFrame(targetWindow)?.matches(frame!) == true &&
+                    hostID.map { WindowOrder.isAbove(target: targetID, host: $0, ordered: currentOrder) } == true
+                if displayed {
+                    displayWaitingSince = nil
+                    status("已连接 Codex。切换 VS Code 窗口时会自动转移。")
+                } else {
+                    if displayWaitingSince == nil { displayWaitingSince = Date() }
+                    if Date().timeIntervalSince(displayWaitingSince!) > 3 {
+                        throw BridgeFailure("Codex 窗口未能显示在编辑区前方，请点击“重新连接”重试。")
+                    }
+                    status("正在显示 Codex 窗口……")
                 }
             case .hide:
                 if attribute(targetApplication, kAXHiddenAttribute) as? Bool != true {
                     try setAttribute(targetApplication, kAXHiddenAttribute, kCFBooleanTrue)
                 }
+                displayWaitingSince = nil
+                status("Codex 已暂时隐藏，返回此标签后会重新显示。")
             case .idle:
-                break
+                displayWaitingSince = nil
+                if host != nil { status("已找到编辑区，等待此 VS Code 窗口激活……") }
             }
+        }
+    }
+
+    private func status(_ message: String) {
+        if lastStatus != message {
+            lastStatus = message
+            bridgeEvent("status", message)
         }
     }
 
