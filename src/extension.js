@@ -43,10 +43,10 @@ function statePath() {
   return path.join(extensionContext.globalStorageUri.fsPath, 'window-state.json');
 }
 
-async function recover() {
+async function recover(marker) {
   await vscode.workspace.fs.createDirectory(extensionContext.globalStorageUri);
   return new Promise((resolve) => {
-    const child = launchBridge({ recoverOnly: true, stdio: 'ignore' });
+    const child = launchBridge({ marker, recoverOnly: true, stdio: 'ignore' });
     child.once('error', () => resolve(false));
     child.once('exit', (code) => resolve(code === 0));
   });
@@ -71,7 +71,7 @@ function stopBridge() {
       await session.exit;
     }
     if (code === null || code !== 0) {
-      const restored = await recover();
+      const restored = await recover(session.marker);
       if (!restored) vscode.window.showErrorMessage('Codex 窗口恢复失败；请运行“Codex 桌面：恢复独立窗口”重试。');
     }
   })();
@@ -82,10 +82,10 @@ async function startBridge(panel, marker) {
   await stopBridge();
   if (currentPanel !== panel || !panel.visible) return;
   await vscode.workspace.fs.createDirectory(extensionContext.globalStorageUri);
-  if (currentPanel !== panel) return;
+  if (currentPanel !== panel || !panel.visible) return;
 
   const child = launchBridge({ marker, stdio: ['pipe', 'pipe', 'pipe'] });
-  const session = { child, expected: false };
+  const session = { child, marker, expected: false };
   session.exit = new Promise((resolve) => {
     child.once('exit', resolve);
     child.once('error', () => resolve(-1));
@@ -122,7 +122,7 @@ async function startBridge(panel, marker) {
   child.once('exit', async (code) => {
     if (bridge === session) bridge = undefined;
     if (!session.expected && code !== 0) {
-      await recover();
+      await recover(marker);
       if (currentPanel === panel && !session.errorReported) {
         panel.webview.postMessage({ type: 'error', message: '窗口助手已退出；请检查 Codex 是否仍在运行，然后重新连接。' });
       }

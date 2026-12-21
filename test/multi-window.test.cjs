@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { isDeepStrictEqual } = require('node:util');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -41,8 +42,12 @@ function createTestBridge(directory, mutexName) {
   }`);
   assert.ok(source.includes('Local\\CodexDesktopInVSCode'), '无法隔离测试互斥锁');
   source = source.replace('Local\\CodexDesktopInVSCode', `Local\\${mutexName}`);
-  const overrides = `function Find-CodexWindow {
-  return @{ window = [IntPtr][long]$env:TEST_TARGET; process = (Get-Process -Id ([int]$env:TEST_TARGET_PID)) }
+  const overrides = `function Find-CodexWindows {
+  $process = Get-Process -Id ([int]$env:TEST_TARGET_PID)
+  @{ window = [IntPtr][long]$env:TEST_FIRST_TARGET; process = $process }
+  if (Test-Path -LiteralPath $env:TEST_SECOND_TARGET_AVAILABLE) {
+    @{ window = [IntPtr][long]$env:TEST_SECOND_TARGET; process = $process }
+  }
 }
 function Find-HostDocument([string]$Name) {
   $handle = if ($Name -eq 'first') { [long]$env:TEST_FIRST } else { [long]$env:TEST_SECOND }
@@ -57,10 +62,11 @@ function Find-HostDocument([string]$Name) {
   return script;
 }
 
-function startBridge(script, marker, state, foreground, windows, children, recover = false) {
+function startBridge(fixture, marker, { recover = false } = {}) {
+  const { script, state, directory, foreground, secondTargetAvailable, windows, children } = fixture;
   const bootstrap = '$source = [System.IO.File]::ReadAllText($env:TEST_SCRIPT, [System.Text.Encoding]::UTF8); ' +
     '& ([ScriptBlock]::Create($source)) -Marker $env:TEST_MARKER -HostPid ([int]$env:TEST_HOST_PID) ' +
-    '-StatePath $env:TEST_STATE -Recover:($env:TEST_RECOVER -eq "1")';
+    '-StatePath $env:TEST_STATE -BindingsPath $env:TEST_BINDINGS -Recover:($env:TEST_RECOVER -eq "1")';
   const child = spawn('powershell.exe', [
     '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(bootstrap, 'utf16le').toString('base64')
   ], {
@@ -71,9 +77,12 @@ function startBridge(script, marker, state, foreground, windows, children, recov
       TEST_MARKER: marker,
       TEST_HOST_PID: String(process.pid),
       TEST_STATE: state,
+      TEST_BINDINGS: directory,
       TEST_RECOVER: recover ? '1' : '0',
       TEST_FOREGROUND: foreground,
-      TEST_TARGET: String(windows.target.handle),
+      TEST_FIRST_TARGET: String(windows.firstTarget.handle),
+      TEST_SECOND_TARGET: String(windows.secondTarget.handle),
+      TEST_SECOND_TARGET_AVAILABLE: secondTargetAvailable,
       TEST_TARGET_PID: String(windows.processId),
       TEST_FIRST: String(windows.first.handle),
       TEST_SECOND: String(windows.second.handle)
@@ -98,6 +107,7 @@ function startBridge(script, marker, state, foreground, windows, children, recov
   child.stderr.on('data', (chunk) => { child.errors += chunk.toString(); });
   child.on('exit', (code) => { child.exited = true; child.exitCodeSeen = code; });
   child.stdin.on('error', () => {});
+  if (!recover) child.stdin.write('{"type":"visibility","visible":true}\n');
   children.push(child);
   return child;
 }
@@ -106,14 +116,17 @@ function stopBridge(child) {
   if (!child.exited) child.stdin.end('{"type":"stop"}\n');
 }
 
-async function createFixture(t) {
+async function createFixture(t, { multipleTargets = true } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-multi-window-'));
   const status = path.join(directory, 'windows.json');
   const state = path.join(directory, 'state.json');
   const foreground = path.join(directory, 'foreground.txt');
+  const secondTargetAvailable = path.join(directory, 'second-target-available');
+  const moveSecondHost = path.join(directory, 'move-second-host');
   const children = [];
   const fixture = spawn('powershell.exe', [
-    '-NoLogo', '-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'fixtures/windows.ps1'), '-StatusPath', status
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'fixtures/windows.ps1'),
+    '-StatusPath', status, '-MoveSecondHostPath', moveSecondHost
   ], { windowsHide: true });
   children.push(fixture);
   fixture.stderr.resume();
@@ -129,111 +142,143 @@ async function createFixture(t) {
   });
   const windows = await waitFor('测试窗口启动', () => readJson(status));
   writeForeground(foreground, windows.first.handle);
+  if (multipleTargets) fs.writeFileSync(secondTargetAvailable, '');
   const script = createTestBridge(directory, `CodexWindowTest${process.pid}${Date.now()}`);
-  return { directory, status, state, foreground, windows, children, script };
+  return { directory, status, state, foreground, secondTargetAvailable, moveSecondHost, windows, children, script };
 }
 
-test('多个 VS Code 窗口可以转移同一个 Codex 窗口，并在最后关闭时恢复', { skip: process.platform !== 'win32', timeout: 45000 }, async (t) => {
+async function waitForExit(child, description) {
+  await waitFor(description, () => child.exited);
+}
+
+function checkBridge(child) {
+  const error = child.events.find((event) => event.type === 'error');
+  if (error || child.exited) {
+    throw new Error(error?.message || `窗口助手提前退出：${child.exitCodeSeen} ${child.errors}`);
+  }
+}
+
+async function waitForPlacement(fixture, child, host, target) {
+  await waitFor(`${target} 与 ${host} 的位置一致`, () => {
+    checkBridge(child);
+    const now = readJson(fixture.status);
+    return isDeepStrictEqual(now[target].rect, now[host].rect)
+      && now[target].aboveHost && !now[target].topmost;
+  });
+}
+
+test('多个 VS Code 窗口各自定位和恢复对应的 Codex 窗口', { skip: process.platform !== 'win32', timeout: 45000 }, async (t) => {
   const fixture = await createFixture(t);
-  const { script, state, foreground, status, windows, children } = fixture;
-  const original = windows.target.rect;
-  const first = startBridge(script, 'first', state, foreground, windows, children);
-  await waitFor('第一个窗口连接', () => first.events.some((event) => event.type === 'status' && event.message.includes('已连接')));
-  await waitFor('第一个窗口定位 Codex', () => {
-    const now = readJson(status);
-    return JSON.stringify(now.target.rect) === JSON.stringify(now.first.rect);
-  });
-
-  const second = startBridge(script, 'second', state, foreground, windows, children);
-  await waitFor('第二个窗口连接或报错', () => second.events.length || second.exited);
-  assert.equal(second.events.find((event) => event.type === 'error'), undefined, '第二个窗口不应被全局锁拒绝');
-  assert.equal(second.exited, false, '第二个窗口应继续等待焦点');
+  const { foreground, moveSecondHost, status, windows } = fixture;
+  const first = startBridge(fixture, 'first');
+  await waitForPlacement(fixture, first, 'first', 'firstTarget');
+  assert.deepEqual(readJson(status).secondTarget.rect, windows.secondTarget.rect);
 
   writeForeground(foreground, windows.second.handle);
-  await waitFor('Codex 转移到第二个窗口', () => {
-    const error = second.events.find((event) => event.type === 'error');
-    if (error) throw new Error(`第二个窗口错误：${error.message}`);
-    if (second.exited) throw new Error(`第二个窗口提前退出：${second.exitCodeSeen} ${second.errors}`);
-    const now = readJson(status);
-    return JSON.stringify(now.target.rect) === JSON.stringify(now.second.rect);
-  });
-  assert.equal(readJson(status).target.topmost, false);
-  writeForeground(foreground, windows.target.handle);
+  const second = startBridge(fixture, 'second');
+  await waitForPlacement(fixture, second, 'second', 'secondTarget');
+  assert.deepEqual(readJson(status).firstTarget.rect, windows.first.rect);
+
+  writeForeground(foreground, windows.firstTarget.handle);
+  await waitForPlacement(fixture, first, 'first', 'firstTarget');
+  fs.writeFileSync(moveSecondHost, '');
+  await waitFor('第二个宿主移到不同的位置', () => !isDeepStrictEqual(readJson(status).second.rect, windows.second.rect));
   await sleep(600);
-  assert.deepEqual(readJson(status).target.rect, readJson(status).second.rect, '操作 Codex 时应留在当前窗口');
-  const recovery = startBridge(script, 'other', state, foreground, windows, children, true);
-  await waitFor('其他窗口的恢复请求结束', () => recovery.exited);
-  assert.equal(recovery.exitCodeSeen, 1, '其他窗口仍在使用时不能恢复独立窗口');
-  assert.equal(readJson(state).ownerMarker, 'second');
-  assert.deepEqual(readJson(status).target.rect, readJson(status).second.rect);
+  checkBridge(second);
+  assert.deepEqual(readJson(status).secondTarget.rect, windows.second.rect);
 
-  writeForeground(foreground, windows.first.handle);
-  await waitFor('Codex 转回第一个窗口', () => {
-    const now = readJson(status);
-    return JSON.stringify(now.target.rect) === JSON.stringify(now.first.rect);
-  });
-  writeForeground(foreground, windows.second.handle);
-  await waitFor('Codex 再次转移到第二个窗口', () => {
-    const now = readJson(status);
-    return JSON.stringify(now.target.rect) === JSON.stringify(now.second.rect);
-  });
+  writeForeground(foreground, windows.secondTarget.handle);
+  await waitForPlacement(fixture, second, 'second', 'secondTarget');
+  await sleep(600);
+  checkBridge(first);
+  assert.deepEqual(readJson(status).firstTarget.rect, windows.first.rect);
 
   stopBridge(first);
-  await waitFor('非当前窗口退出', () => first.exited);
-  assert.ok(fs.existsSync(state), '关闭非当前窗口不能删除恢复记录');
-  assert.deepEqual(readJson(status).target.rect, readJson(status).second.rect);
+  await waitForExit(first, '第一个窗口助手退出');
+  assert.equal(first.exitCodeSeen, 0, first.errors);
+  await waitFor('第一个 Codex 窗口恢复', () => isDeepStrictEqual(readJson(status).firstTarget.rect, windows.firstTarget.rect));
+  await waitForPlacement(fixture, second, 'second', 'secondTarget');
 
   stopBridge(second);
-  await waitFor('当前窗口退出', () => second.exited);
-  await waitFor('原始位置恢复', () => JSON.stringify(readJson(status).target.rect) === JSON.stringify(original));
-  assert.equal(fs.existsSync(state), false);
+  await waitForExit(second, '第二个窗口助手退出');
+  assert.equal(second.exitCodeSeen, 0, second.errors);
+  await waitFor('第二个 Codex 窗口恢复', () => isDeepStrictEqual(readJson(status).secondTarget.rect, windows.secondTarget.rect));
 });
 
-test('当前窗口助手崩溃后，关闭剩余窗口仍恢复 Codex 原始位置', { skip: process.platform !== 'win32', timeout: 45000 }, async (t) => {
-  const fixture = await createFixture(t);
-  const { script, state, foreground, status, windows, children } = fixture;
-  const original = windows.target.rect;
-  const first = startBridge(script, 'first', state, foreground, windows, children);
-  await waitFor('第一个窗口持有 Codex', () => readJson(state).ownerMarker === 'first');
-  const second = startBridge(script, 'second', state, foreground, windows, children);
-  await waitFor('第二个窗口连接', () => second.events.some((event) => event.type === 'status'));
-  writeForeground(foreground, windows.second.handle);
-  await waitFor('第二个窗口持有 Codex', () => readJson(state).ownerMarker === 'second');
-  await waitFor('Codex 已转移', () => {
-    const now = readJson(status);
-    return JSON.stringify(now.target.rect) === JSON.stringify(now.second.rect);
-  });
+test('只有一个可用的 Codex 窗口时，第二个 VS Code 窗口等待新窗口', { skip: process.platform !== 'win32', timeout: 45000 }, async (t) => {
+  const fixture = await createFixture(t, { multipleTargets: false });
+  const { foreground, status, windows } = fixture;
+  const first = startBridge(fixture, 'first');
+  await waitForPlacement(fixture, first, 'first', 'firstTarget');
 
-  writeForeground(foreground, windows.target.handle);
-  second.kill();
-  await waitFor('当前窗口助手退出', () => second.exited);
+  writeForeground(foreground, windows.second.handle);
+  const second = startBridge(fixture, 'second');
+  await waitFor('第二个窗口助手反馈连接状态', () => {
+    checkBridge(second);
+    return second.events.some((event) => event.type === 'status' && /可用|已连接/.test(event.message));
+  });
+  await sleep(600);
+  checkBridge(first);
+  checkBridge(second);
+  assert.deepEqual(readJson(status).firstTarget.rect, windows.first.rect);
+  assert.deepEqual(readJson(status).secondTarget.rect, windows.secondTarget.rect);
+  assert.ok(second.events.some((event) => event.type === 'status' && event.message.includes('可用')),
+    '第二个窗口应提示等待可用的 Codex 窗口');
+
+  fs.writeFileSync(fixture.secondTargetAvailable, '');
+  await waitForPlacement(fixture, second, 'second', 'secondTarget');
+  assert.deepEqual(readJson(status).firstTarget.rect, windows.first.rect);
+
+  stopBridge(second);
+  await waitForExit(second, '第二个窗口助手退出');
+  assert.equal(second.exitCodeSeen, 0, second.errors);
+  await waitFor('新 Codex 窗口恢复到绑定之前的位置', () => isDeepStrictEqual(readJson(status).secondTarget.rect, windows.secondTarget.rect));
+  assert.deepEqual(readJson(status).firstTarget.rect, windows.first.rect);
   stopBridge(first);
-  await waitFor('剩余窗口退出', () => first.exited);
-  await waitFor('崩溃后恢复原始位置', () => JSON.stringify(readJson(status).target.rect) === JSON.stringify(original), 4000);
-  assert.equal(fs.existsSync(state), false);
+  await waitForExit(first, '第一个窗口助手退出');
+  assert.equal(first.exitCodeSeen, 0, first.errors);
 });
 
-test('当前窗口助手崩溃后，另一个窗口可以接管并最终恢复 Codex', { skip: process.platform !== 'win32', timeout: 45000 }, async (t) => {
+test('恢复异常退出的窗口助手只恢复它自己的 Codex 窗口', { skip: process.platform !== 'win32', timeout: 45000 }, async (t) => {
   const fixture = await createFixture(t);
-  const { script, state, foreground, status, windows, children } = fixture;
-  const original = windows.target.rect;
-  const first = startBridge(script, 'first', state, foreground, windows, children);
-  await waitFor('第一个窗口持有 Codex', () => readJson(state).ownerMarker === 'first');
-  const second = startBridge(script, 'second', state, foreground, windows, children);
-  await waitFor('第二个窗口连接', () => second.events.some((event) => event.type === 'status'));
-  writeForeground(foreground, windows.second.handle);
-  await waitFor('第二个窗口持有 Codex', () => readJson(state).ownerMarker === 'second');
-  second.kill();
-  await waitFor('当前窗口助手退出', () => second.exited);
+  const { foreground, status, windows } = fixture;
+  const first = startBridge(fixture, 'first');
+  await waitForPlacement(fixture, first, 'first', 'firstTarget');
 
-  writeForeground(foreground, windows.first.handle);
-  await waitFor('剩余窗口接管 Codex', () => readJson(state).ownerMarker === 'first');
-  await waitFor('Codex 回到剩余窗口', () => {
-    const now = readJson(status);
-    return JSON.stringify(now.target.rect) === JSON.stringify(now.first.rect);
-  });
+  writeForeground(foreground, windows.second.handle);
+  const second = startBridge(fixture, 'second');
+  await waitForPlacement(fixture, second, 'second', 'secondTarget');
+
+  second.kill();
+  await waitForExit(second, '第二个窗口助手异常退出');
+
+  const unrelatedRecovery = startBridge(fixture, 'first', { recover: true });
+  await waitForExit(unrelatedRecovery, '第一个窗口的恢复助手退出');
+  assert.deepEqual(readJson(status).firstTarget.rect, windows.first.rect);
+  assert.deepEqual(readJson(status).secondTarget.rect, windows.second.rect);
+
+  const recovery = startBridge(fixture, 'second', { recover: true });
+  await waitForExit(recovery, '第二个窗口的恢复助手退出');
+  assert.equal(recovery.exitCodeSeen, 0, recovery.events.find((event) => event.type === 'error')?.message || recovery.errors);
+  await waitFor('恢复第二个 Codex 窗口', () => isDeepStrictEqual(readJson(status).secondTarget.rect, windows.secondTarget.rect));
+  assert.deepEqual(readJson(status).firstTarget.rect, windows.first.rect);
+
+  writeForeground(foreground, windows.firstTarget.handle);
+  await waitForPlacement(fixture, first, 'first', 'firstTarget');
+
+  writeForeground(foreground, windows.second.handle);
+  const replacement = startBridge(fixture, 'second');
+  await waitForPlacement(fixture, replacement, 'second', 'secondTarget');
+
+  stopBridge(replacement);
   stopBridge(first);
-  await waitFor('剩余窗口退出', () => first.exited);
-  await waitFor('恢复原始位置', () => JSON.stringify(readJson(status).target.rect) === JSON.stringify(original));
-  assert.equal(fs.existsSync(state), false);
+  await waitForExit(replacement, '重新连接的窗口助手退出');
+  await waitForExit(first, '第一个窗口助手退出');
+  assert.equal(replacement.exitCodeSeen, 0, replacement.errors);
+  assert.equal(first.exitCodeSeen, 0, first.errors);
+  await waitFor('两个 Codex 窗口各自恢复', () => {
+    const now = readJson(status);
+    return isDeepStrictEqual(now.firstTarget.rect, windows.firstTarget.rect)
+      && isDeepStrictEqual(now.secondTarget.rect, windows.secondTarget.rect);
+  });
 });

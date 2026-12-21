@@ -66,6 +66,7 @@ function loadExtension(platform = 'win32') {
     child.stderr.resume = () => {};
     child.kill = () => queueMicrotask(() => child.emit('exit', 1));
     child.recoverOnly = options.env.CODEX_EMBED_RECOVER === '1';
+    child.marker = options.env.CODEX_EMBED_MARKER;
     children.push(child);
     if (options.stdio === 'ignore') queueMicrotask(() => child.emit('exit', 0));
     return child;
@@ -165,5 +166,7 @@ test('窗口助手异常退出时尝试恢复已保存的窗口状态', async ()
   await settle();
   assert.equal(env.children.length, 2);
   assert.equal(env.children[1].recoverOnly, true);
+  assert.match(env.children[0].marker, /^codex-desktop-host-/);
+  assert.equal(env.children[1].marker, env.children[0].marker);
   await env.extension.deactivate();
 });
